@@ -36,6 +36,7 @@ use function parse_str;
 use function parse_url;
 use function preg_match;
 use function preg_replace;
+use function stripos;
 use function strlen;
 use function strpos;
 use function strstr;
@@ -576,7 +577,8 @@ class Request implements Stringable
         if ($bodyBuffer === '') {
             return;
         }
-        $isJson = stripos($contentType, 'json') !== false;
+        $mediaType = explode(';', $contentType, 2)[0];
+        $isJson = stripos($mediaType, 'json') !== false;
         $cacheable = !isset($bodyBuffer[static::MAX_CACHE_STRING_LENGTH]);
         $cacheKey = $cacheable ? ($isJson ? 'json:' : 'form:') . $bodyBuffer : '';
         if ($cacheable && isset($cache[$cacheKey])) {

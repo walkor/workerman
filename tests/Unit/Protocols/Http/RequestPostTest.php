@@ -45,4 +45,22 @@ it('parses JSON media types regardless of case', function (string $contentType) 
     'uppercase' => ['APPLICATION/JSON'],
     'charset parameter' => ['application/Json; charset=utf-8'],
     'vendor media type' => ['APPLICATION/PROBLEM+JSON'],
+    'vendor media type with charset' => ['Application/Problem+JSON; charset=utf-8'],
+]);
+
+it('ignores JSON in form content type parameters', function (string $contentType) {
+    $expected = ['limit' => '20', 'contentType' => $contentType];
+    $body = http_build_query($expected);
+
+    for ($repeat = 0; $repeat < 2; ++$repeat) {
+        $request = new Request("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: $contentType\r\n"
+            . 'Content-Length: ' . strlen($body) . "\r\n\r\n" . $body);
+
+        expect($request->post())->toBe($expected);
+    }
+})->with([
+    'lowercase parameter value' => ['application/x-www-form-urlencoded; profile=json'],
+    'uppercase parameter value' => ['application/x-www-form-urlencoded; profile=JSON'],
+    'parameter name' => ['application/x-www-form-urlencoded; json=1'],
+    'quoted parameter after charset' => ['application/x-www-form-urlencoded; charset=utf-8; profile="example; format=Json"'],
 ]);
