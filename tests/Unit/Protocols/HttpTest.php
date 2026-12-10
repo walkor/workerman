@@ -953,3 +953,119 @@ describe('chunked requests cannot be buffered past maxPackageSize (Http::input)'
         }, '413 Payload Too Large');
     });
 });
+
+describe('chunked requests are parsed incrementally (Http::input)', function () {
+    $head = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    /**
+     * Feed every prefix of $message to one connection, as reads of one more byte each, and to a fresh
+     * connection per prefix. Both must agree on every result, so resuming never changes the outcome.
+     *
+     * @return array{list<int>, list<int>, bool, bool}
+     */
+    $feed = function (string $message): array {
+        /** @var TcpConnection&\Mockery\MockInterface $incremental */
+        $incremental = Mockery::spy(TcpConnection::class);
+        $incremental->context = new stdClass();
+        $incremental->maxPackageSize = 1024;
+        $incrementalResults = $freshResults = [];
+        $freshRejected = false;
+        for ($length = 1; $length <= strlen($message); $length++) {
+            /** @var TcpConnection&\Mockery\MockInterface $fresh */
+            $fresh = Mockery::spy(TcpConnection::class);
+            $fresh->context = new stdClass();
+            $fresh->maxPackageSize = 1024;
+            $freshResults[] = Http::input(substr($message, 0, $length), $fresh);
+            $incrementalResults[] = Http::input(substr($message, 0, $length), $incremental);
+            try {
+                $fresh->shouldHaveReceived('end');
+                $freshRejected = true;
+                break;
+            } catch (Throwable) {
+                // not rejected at this length
+            }
+        }
+        $incrementalRejected = true;
+        try {
+            $incremental->shouldHaveReceived('end');
+        } catch (Throwable) {
+            $incrementalRejected = false;
+        }
+
+        return [$incrementalResults, $freshResults, $incrementalRejected, $freshRejected];
+    };
+
+    it('gives the same result byte by byte as on a complete buffer', function (string $body) use ($head, $feed) {
+        $message = $head . $body;
+        [$incremental, $fresh, $incrementalRejected, $freshRejected] = $feed($message);
+
+        expect($incremental)->toBe($fresh)
+            ->and($incrementalRejected)->toBeFalse()
+            ->and($freshRejected)->toBeFalse()
+            ->and(array_pop($incremental))->toBe(strlen($message))
+            ->and(array_sum($incremental))->toBe(0);
+    })->with([
+        'one chunk' => ["5\r\nhello\r\n0\r\n\r\n"],
+        'several chunks' => ["5\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\n\r\n"],
+        'chunk extensions' => ["5;a=b\r\nhello\r\n3;x\r\nabc\r\n0;last\r\n\r\n"],
+        'trailers' => ["5\r\nhello\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\n"],
+        'semicolon and CRLF inside chunk data' => ["8\r\na;b\r\nc;d\r\n5\r\n0\r\n\r\n\r\n0\r\n\r\n"],
+        'empty body' => ["0\r\n\r\n"],
+        'hex sizes' => ["a\r\n0123456789\r\nA\r\n0123456789\r\n0\r\n\r\n"],
+    ]);
+
+    it('rejects a malformed message at the same byte as on a complete buffer', function (string $body) use ($head, $feed) {
+        [$incremental, $fresh, $incrementalRejected, $freshRejected] = $feed($head . $body);
+
+        expect($incremental)->toBe($fresh)
+            ->and($incrementalRejected)->toBeTrue()
+            ->and($freshRejected)->toBeTrue();
+    })->with([
+        'bad size after a good chunk' => ["5\r\nhello\r\nxyz\r\nabc\r\n0\r\n\r\n"],
+        'missing CRLF after the second chunk' => ["5\r\nhello\r\n3\r\nabcXX0\r\n\r\n"],
+        'oversized third chunk' => ["5\r\nhello\r\n1\r\na\r\nfffff\r\n"],
+    ]);
+
+    it('starts from scratch for the next request on the same connection', function () use ($head) {
+        /** @var TcpConnection&\Mockery\MockInterface $tcpConnection */
+        $tcpConnection = Mockery::spy(TcpConnection::class);
+        $tcpConnection->context = new stdClass();
+        $tcpConnection->maxPackageSize = 1024;
+        $first = $head . "5\r\nhello\r\n0\r\nX-A: 1\r\n\r\n";
+        $second = $head . "3\r\nabc\r\n0\r\n\r\n";
+
+        // The first request arrives in two reads, the second one is complete.
+        expect(Http::input(substr($first, 0, -6), $tcpConnection))->toBe(0)
+            ->and(Http::input($first . $second, $tcpConnection))->toBe(strlen($first))
+            ->and(Http::input($second, $tcpConnection))->toBe(strlen($second));
+        // A request cut inside its first chunk, then one that is cut at a different place.
+        expect(Http::input(substr($first, 0, strlen($head) + 5), $tcpConnection))->toBe(0)
+            ->and(Http::input($second, $tcpConnection))->toBe(strlen($second));
+        $tcpConnection->shouldNotHaveReceived('end');
+    });
+
+    it('does not rescan the chunks it has already seen', function () use ($head) {
+        /** @var TcpConnection&\Mockery\MockInterface $tcpConnection */
+        $tcpConnection = Mockery::spy(TcpConnection::class);
+        $tcpConnection->context = new stdClass();
+        $tcpConnection->maxPackageSize = 10 * 1024 * 1024;
+        // 512 KB of one-byte chunks, delivered in 8 KB reads. Rescanning made this take many seconds.
+        $message = $head . str_repeat("1\r\na\r\n", 87381) . "0\r\n\r\n";
+        $start = microtime(true);
+        $result = 0;
+        for ($length = 8192; $result === 0; $length += 8192) {
+            $result = Http::input(substr($message, 0, $length), $tcpConnection);
+        }
+        $inputTime = microtime(true) - $start;
+
+        $tcpConnection->context->chunked = true;
+        $start = microtime(true);
+        $request = Http::decode($message, $tcpConnection);
+        $decodeTime = microtime(true) - $start;
+
+        expect($result)->toBe(strlen($message))
+            ->and(strlen($request->rawBody()))->toBe(87381)
+            ->and($inputTime)->toBeLessThan(3.0)
+            ->and($decodeTime)->toBeLessThan(3.0);
+    });
+});
