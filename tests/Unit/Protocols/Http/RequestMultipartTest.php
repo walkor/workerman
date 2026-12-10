@@ -60,3 +60,35 @@ it('ignores malformed multipart boundary', function (string $contentType) {
     'empty quoted' => ['multipart/form-data; boundary=""'],
     'unterminated quote' => ['multipart/form-data; boundary="ABC123'],
 ]);
+
+it('strips directories from the uploaded file name and keeps them in full_path', function (string $filename, string $name) {
+    $body = "--B\r\n"
+        . "Content-Disposition: form-data; name=\"f\"; filename=\"$filename\"\r\n"
+        . "Content-Type: text/plain\r\n"
+        . "\r\n"
+        . "data\r\n"
+        . "--B--\r\n";
+    $request = new Request("POST /upload HTTP/1.1\r\n"
+        . "Host: localhost\r\n"
+        . "Content-Type: multipart/form-data; boundary=B\r\n"
+        . "Content-Length: " . strlen($body) . "\r\n"
+        . "\r\n"
+        . $body);
+
+    expect($request->file('f'))->toMatchArray([
+        'name' => $name,
+        'full_path' => $filename,
+        'size' => 4,
+        'error' => UPLOAD_ERR_OK,
+    ]);
+})->with([
+    'plain name' => ['a.txt', 'a.txt'],
+    'parent directories' => ['../../../x.php', 'x.php'],
+    'absolute path' => ['/etc/cron.d/x', 'x'],
+    'windows path' => ['C:\\Users\\a\\x.php', 'x.php'],
+    'windows parent directories' => ['..\\..\\x.php', 'x.php'],
+    'mixed separators' => ['a/b\\..\\c/x.php', 'x.php'],
+    'directory upload' => ['photos/2026/a.jpg', 'a.jpg'],
+    'only dots' => ['..', '..'],
+    'trailing slash leaves no name' => ['../', ''],
+]);

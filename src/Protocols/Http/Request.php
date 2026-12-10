@@ -33,7 +33,6 @@ use function ltrim;
 use function microtime;
 use function pack;
 use function parse_str;
-use function parse_url;
 use function preg_match;
 use function preg_replace;
 use function stripos;
@@ -344,10 +343,11 @@ class Request implements Stringable
      */
     protected function parseUriComponents(): void
     {
-        $uri = $this->uri();
-        $parsed = parse_url($uri);
-        $this->data['path'] = $parsed['path'] ?? '/';
-        $this->data['query_string'] = $parsed['query'] ?? '';
+        // Not parse_url(): it reads "//a/b" as host "a" + path "/b" and fails on "/a:80", so the path
+        // the application routes on would differ from the one a proxy in front applied its rules to.
+        $parts = explode('?', explode('#', $this->uri(), 2)[0], 2);
+        $this->data['path'] = $parts[0] !== '' ? $parts[0] : '/';
+        $this->data['query_string'] = $parts[1] ?? '';
     }
 
     /**
@@ -684,7 +684,8 @@ class Request implements Stringable
                         }
                         $uploadKey = $fileName;
                         // Parse upload files.
-                        $file = [...$file, 'name' => $match[2], 'tmp_name' => $tmpFile, 'size' => $size, 'error' => $error, 'full_path' => $match[2]];
+                        // Like PHP's $_FILES, "name" carries no directory part; the client's path stays in full_path.
+                        $file = [...$file, 'name' => preg_replace('~^.*[/\\\\]~s', '', $match[2]), 'tmp_name' => $tmpFile, 'size' => $size, 'error' => $error, 'full_path' => $match[2]];
                         $file['type'] ??= '';
                         break;
                     }
