@@ -635,3 +635,62 @@ it('dealHandshake builds the request from the header block only', function () {
 
     expect($body)->toBe('');
 });
+
+it('input handles a buffer full of control frames without one nested call per frame', function (string $frame) {
+    $count = 14000;
+    $connection = wsTestMockWebSocketConnectionForInput();
+    $connection->worker = null;
+    $connection->shouldReceive('send');
+    $consumed = 0;
+    $peak = 0;
+    /** @var \Mockery\Expectation $consume */
+    $consume = $connection->shouldReceive('consumeRecvBuffer');
+    $consume->andReturnUsing(function () use (&$consumed, &$peak) {
+        $consumed++;
+        $peak = max($peak, memory_get_usage());
+    });
+
+    $buffer = str_repeat($frame, $count);
+    $before = memory_get_usage();
+
+    expect(Websocket::input($buffer, $connection))->toBe(0)
+        ->and($consumed)->toBe($count)
+        // Recursion kept one copy of the remaining buffer per frame: hundreds of megabytes for this input.
+        ->and($peak - $before)->toBeLessThan(32 * 1024 * 1024);
+})->with([
+    'pong' => ["\x8a\x80\x00\x00\x00\x00"],
+    'ping' => ["\x89\x80\x00\x00\x00\x00"],
+]);
+
+it('input handles a buffer full of empty fragments without one nested call per frame', function () {
+    $count = 14000;
+    $connection = wsTestMockWebSocketConnectionForInput();
+    $consumed = 0;
+    $peak = 0;
+    /** @var \Mockery\Expectation $consume */
+    $consume = $connection->shouldReceive('consumeRecvBuffer');
+    $consume->andReturnUsing(function () use (&$consumed, &$peak) {
+        $consumed++;
+        $peak = max($peak, memory_get_usage());
+    });
+
+    // A text frame without fin, then empty continuation frames, all masked with a zero key.
+    $buffer = "\x01\x80\x00\x00\x00\x00" . str_repeat("\x00\x80\x00\x00\x00\x00", $count - 1);
+    $before = memory_get_usage();
+
+    expect(Websocket::input($buffer, $connection))->toBe(0)
+        ->and($consumed)->toBe($count)
+        ->and($connection->context->websocketFragmented)->toBeTrue()
+        ->and($peak - $before)->toBeLessThan(32 * 1024 * 1024);
+});
+
+it('input still delivers the data frame that follows a run of control frames', function () {
+    $connection = wsTestMockWebSocketConnectionForInput();
+    $connection->worker = null;
+    /** @var \Mockery\Expectation $consume */
+    $consume = $connection->shouldReceive('consumeRecvBuffer');
+    $consume->times(3);
+    $text = wsTestBuildMaskedFrame(Websocket::BINARY_TYPE_BLOB, 'hello');
+
+    expect(Websocket::input(str_repeat("\x8a\x80\x00\x00\x00\x00", 3) . $text, $connection))->toBe(strlen($text));
+});

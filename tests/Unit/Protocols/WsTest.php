@@ -415,3 +415,23 @@ it('dealHandshake reports a frame pipelined behind the 101 response', function (
 
     expect(Ws::dealHandshake($response . $frame, $connection))->toBe(strlen($frame));
 });
+
+it('input handles a buffer full of control frames without one nested call per frame', function () {
+    $count = 14000;
+    $connection = wsTestMockAsyncConnectionAfterHandshake();
+    $consumed = 0;
+    $peak = 0;
+    /** @var \Mockery\Expectation $consume */
+    $consume = $connection->shouldReceive('consumeRecvBuffer');
+    $consume->andReturnUsing(function () use (&$consumed, &$peak) {
+        $consumed++;
+        $peak = max($peak, memory_get_usage());
+    });
+
+    $buffer = str_repeat("\x8a\x00", $count);
+    $before = memory_get_usage();
+
+    expect(Ws::input($buffer, $connection))->toBe(0)
+        ->and($consumed)->toBe($count)
+        ->and($peak - $before)->toBeLessThan(32 * 1024 * 1024);
+});

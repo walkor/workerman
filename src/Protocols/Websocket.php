@@ -120,207 +120,213 @@ class Websocket
 
     public static function input(string $buffer, TcpConnection $connection): int
     {
-        // Receive length.
-        $recvLen = strlen($buffer);
-        // We need more data.
-        if ($recvLen < 6) {
-            return 0;
-        }
-
-        // Has not yet completed the handshake.
-        if (empty($connection->context->websocketHandshake)) {
-            return static::dealHandshake($buffer, $connection);
-        }
-
-        // Buffer websocket frame data.
-        if ($connection->context->websocketCurrentFrameLength) {
-            // We need more frame data.
-            if ($connection->context->websocketCurrentFrameLength > $recvLen) {
-                // Return 0, because it is not clear the full packet length, waiting for the frame of fin=1.
-                return 0;
-            }
-        } else {
-            $firstByte = ord($buffer[0]);
-            $secondByte = ord($buffer[1]);
-            $dataLen = $secondByte & 127;
-            $isFinFrame = $firstByte >> 7;
-            $masked = $secondByte >> 7;
-            $opcode = $firstByte & 0xf;
-
-            if (!$masked) {
-                Worker::safeEcho("frame not masked so close the connection\n");
-                $connection->close();
+        // A loop, not recursion: every nested call would keep its own copy of the remaining buffer alive.
+        while (true) {
+            // Receive length.
+            $recvLen = strlen($buffer);
+            // We need more data.
+            if ($recvLen < 6) {
                 return 0;
             }
 
-            // RFC 6455 section 5.2: rsv bits must be zero unless a negotiated extension defines them.
-            // permessage-deflate is the only extension supported here and it only defines rsv1 on data frames.
-            $rsv = $firstByte & 0x70;
-            if ($rsv !== 0 && ($rsv !== 0x40 || $opcode >= 0x8 || !$connection->context->websocketPermessageDeflate)) {
-                Worker::safeEcho("frame sets rsv bits without a negotiated extension so close the connection\n");
-                $connection->close();
-                return 0;
+            // Has not yet completed the handshake.
+            if (empty($connection->context->websocketHandshake)) {
+                return static::dealHandshake($buffer, $connection);
             }
 
-            // RFC 6455 section 5.5: control frames must not be fragmented and carry at most 125 bytes.
-            if ($opcode >= 0x8 && ($dataLen > 125 || !$isFinFrame)) {
-                Worker::safeEcho("invalid control frame so close the connection\n");
-                $connection->close();
-                return 0;
-            }
-
-            // RFC 6455 section 5.4: a continuation frame needs a message in progress, and a new data
-            // frame must not interrupt one.
-            if ($opcode < 0x8 && ($opcode === 0x0) !== $connection->context->websocketFragmented) {
-                Worker::safeEcho("unexpected message fragmentation so close the connection\n");
-                $connection->close();
-                return 0;
-            }
-
-            switch ($opcode) {
-                case 0x0:
-                    // Blob type.
-                case 0x1:
-                    // Arraybuffer type.
-                case 0x2:
-                    // Ping package.
-                case 0x9:
-                    // Pong package.
-                case 0xa:
-                    break;
-                // Close package.
-                case 0x8:
-                    // A masked control frame is always $dataLen + 6 bytes.
-                    if ($recvLen < $dataLen + 6) {
-                        return 0;
-                    }
-                    // The frame is handled here, so take it out of the receive buffer.
-                    $connection->consumeRecvBuffer($dataLen + 6);
-                    // Try to emit onWebSocketClose callback.
-                    $closeCb = $connection->onWebSocketClose ?? $connection->worker->onWebSocketClose ?? false;
-                    if ($closeCb) {
-                        try {
-                            $closeCb($connection);
-                        } catch (Throwable $e) {
-                            Worker::stopAll(250, $e);
-                        }
-                    } // Close connection.
-                    else {
-                        $connection->close("\x88\x02\x03\xe8", true);
-                    }
-                    return 0;
-                // Wrong opcode.
-                default :
-                    Worker::safeEcho("error opcode $opcode and close websocket connection. Buffer:" . bin2hex($buffer) . "\n");
-                    $connection->close();
-                    return 0;
-            }
-
-            // Calculate packet length.
-            $headLen = 6;
-            if ($dataLen === 126) {
-                $headLen = 8;
-                if ($headLen > $recvLen) {
+            // Buffer websocket frame data.
+            if ($connection->context->websocketCurrentFrameLength) {
+                // We need more frame data.
+                if ($connection->context->websocketCurrentFrameLength > $recvLen) {
+                    // Return 0, because it is not clear the full packet length, waiting for the frame of fin=1.
                     return 0;
                 }
-                $dataLen = unpack('nn/ntotal_len', $buffer)['total_len'];
             } else {
-                if ($dataLen === 127) {
-                    $headLen = 14;
+                $firstByte = ord($buffer[0]);
+                $secondByte = ord($buffer[1]);
+                $dataLen = $secondByte & 127;
+                $isFinFrame = $firstByte >> 7;
+                $masked = $secondByte >> 7;
+                $opcode = $firstByte & 0xf;
+
+                if (!$masked) {
+                    Worker::safeEcho("frame not masked so close the connection\n");
+                    $connection->close();
+                    return 0;
+                }
+
+                // RFC 6455 section 5.2: rsv bits must be zero unless a negotiated extension defines them.
+                // permessage-deflate is the only extension supported here and it only defines rsv1 on data frames.
+                $rsv = $firstByte & 0x70;
+                if ($rsv !== 0 && ($rsv !== 0x40 || $opcode >= 0x8 || !$connection->context->websocketPermessageDeflate)) {
+                    Worker::safeEcho("frame sets rsv bits without a negotiated extension so close the connection\n");
+                    $connection->close();
+                    return 0;
+                }
+
+                // RFC 6455 section 5.5: control frames must not be fragmented and carry at most 125 bytes.
+                if ($opcode >= 0x8 && ($dataLen > 125 || !$isFinFrame)) {
+                    Worker::safeEcho("invalid control frame so close the connection\n");
+                    $connection->close();
+                    return 0;
+                }
+
+                // RFC 6455 section 5.4: a continuation frame needs a message in progress, and a new data
+                // frame must not interrupt one.
+                if ($opcode < 0x8 && ($opcode === 0x0) !== $connection->context->websocketFragmented) {
+                    Worker::safeEcho("unexpected message fragmentation so close the connection\n");
+                    $connection->close();
+                    return 0;
+                }
+
+                switch ($opcode) {
+                    case 0x0:
+                        // Blob type.
+                    case 0x1:
+                        // Arraybuffer type.
+                    case 0x2:
+                        // Ping package.
+                    case 0x9:
+                        // Pong package.
+                    case 0xa:
+                        break;
+                    // Close package.
+                    case 0x8:
+                        // A masked control frame is always $dataLen + 6 bytes.
+                        if ($recvLen < $dataLen + 6) {
+                            return 0;
+                        }
+                        // The frame is handled here, so take it out of the receive buffer.
+                        $connection->consumeRecvBuffer($dataLen + 6);
+                        // Try to emit onWebSocketClose callback.
+                        $closeCb = $connection->onWebSocketClose ?? $connection->worker->onWebSocketClose ?? false;
+                        if ($closeCb) {
+                            try {
+                                $closeCb($connection);
+                            } catch (Throwable $e) {
+                                Worker::stopAll(250, $e);
+                            }
+                        } // Close connection.
+                        else {
+                            $connection->close("\x88\x02\x03\xe8", true);
+                        }
+                        return 0;
+                    // Wrong opcode.
+                    default :
+                        Worker::safeEcho("error opcode $opcode and close websocket connection. Buffer:" . bin2hex($buffer) . "\n");
+                        $connection->close();
+                        return 0;
+                }
+
+                // Calculate packet length.
+                $headLen = 6;
+                if ($dataLen === 126) {
+                    $headLen = 8;
                     if ($headLen > $recvLen) {
                         return 0;
                     }
-                    $arr = unpack('n/N2c', $buffer);
-                    $dataLen = $arr['c1'] * 4294967296 + $arr['c2'];
+                    $dataLen = unpack('nn/ntotal_len', $buffer)['total_len'];
+                } else {
+                    if ($dataLen === 127) {
+                        $headLen = 14;
+                        if ($headLen > $recvLen) {
+                            return 0;
+                        }
+                        $arr = unpack('n/N2c', $buffer);
+                        $dataLen = $arr['c1'] * 4294967296 + $arr['c2'];
+                    }
                 }
-            }
-            $currentFrameLength = $headLen + $dataLen;
+                $currentFrameLength = $headLen + $dataLen;
 
-            $totalPackageSize = strlen($connection->context->websocketDataBuffer) + $currentFrameLength;
-            if ($totalPackageSize > $connection->maxPackageSize) {
-                Worker::safeEcho("error package. package_length=$totalPackageSize\n");
-                $connection->close();
+                $totalPackageSize = strlen($connection->context->websocketDataBuffer) + $currentFrameLength;
+                if ($totalPackageSize > $connection->maxPackageSize) {
+                    Worker::safeEcho("error package. package_length=$totalPackageSize\n");
+                    $connection->close();
+                    return 0;
+                }
+
+                // Past every early return, so the frame is accepted and the message state can advance.
+                if ($opcode < 0x8) {
+                    $connection->context->websocketFragmented = !$isFinFrame;
+                }
+
+                if ($isFinFrame) {
+                    if ($opcode === 0x9) {
+                        if ($recvLen >= $currentFrameLength) {
+                            $pingData = static::decode(substr($buffer, 0, $currentFrameLength), $connection);
+                            $connection->consumeRecvBuffer($currentFrameLength);
+                            $tmpConnectionType = $connection->websocketType ?? static::BINARY_TYPE_BLOB;
+                            $connection->websocketType = "\x8a";
+                            $pingCb = $connection->onWebSocketPing ?? $connection->worker->onWebSocketPing ?? false;
+                            if ($pingCb) {
+                                try {
+                                    $pingCb($connection, $pingData);
+                                } catch (Throwable $e) {
+                                    Worker::stopAll(250, $e);
+                                }
+                            } else {
+                                $connection->send($pingData);
+                            }
+                            $connection->websocketType = $tmpConnectionType;
+                            if ($recvLen > $currentFrameLength) {
+                                $buffer = substr($buffer, $currentFrameLength);
+                                continue;
+                            }
+                        }
+                        return 0;
+                    }
+
+                    if ($opcode === 0xa) {
+                        if ($recvLen >= $currentFrameLength) {
+                            $pongData = static::decode(substr($buffer, 0, $currentFrameLength), $connection);
+                            $connection->consumeRecvBuffer($currentFrameLength);
+                            $tmpConnectionType = $connection->websocketType ?? static::BINARY_TYPE_BLOB;
+                            $connection->websocketType = "\x8a";
+                            // Try to emit onWebSocketPong callback.
+                            $pongCb = $connection->onWebSocketPong ?? $connection->worker->onWebSocketPong ?? false;
+                            if ($pongCb) {
+                                try {
+                                    $pongCb($connection, $pongData);
+                                } catch (Throwable $e) {
+                                    Worker::stopAll(250, $e);
+                                }
+                            }
+                            $connection->websocketType = $tmpConnectionType;
+                            if ($recvLen > $currentFrameLength) {
+                                $buffer = substr($buffer, $currentFrameLength);
+                                continue;
+                            }
+                        }
+                        return 0;
+                    }
+                    return $currentFrameLength;
+                }
+
+                $connection->context->websocketCurrentFrameLength = $currentFrameLength;
+            }
+
+            // Received just a frame length data.
+            if ($connection->context->websocketCurrentFrameLength === $recvLen) {
+                static::decode($buffer, $connection);
+                $connection->consumeRecvBuffer($connection->context->websocketCurrentFrameLength);
+                $connection->context->websocketCurrentFrameLength = 0;
                 return 0;
             }
 
-            // Past every early return, so the frame is accepted and the message state can advance.
-            if ($opcode < 0x8) {
-                $connection->context->websocketFragmented = !$isFinFrame;
+            // The length of the received data is greater than the length of a frame.
+            if ($connection->context->websocketCurrentFrameLength < $recvLen) {
+                static::decode(substr($buffer, 0, $connection->context->websocketCurrentFrameLength), $connection);
+                $connection->consumeRecvBuffer($connection->context->websocketCurrentFrameLength);
+                $currentFrameLength = $connection->context->websocketCurrentFrameLength;
+                $connection->context->websocketCurrentFrameLength = 0;
+                // Continue to read next frame.
+                $buffer = substr($buffer, $currentFrameLength);
+                continue;
             }
 
-            if ($isFinFrame) {
-                if ($opcode === 0x9) {
-                    if ($recvLen >= $currentFrameLength) {
-                        $pingData = static::decode(substr($buffer, 0, $currentFrameLength), $connection);
-                        $connection->consumeRecvBuffer($currentFrameLength);
-                        $tmpConnectionType = $connection->websocketType ?? static::BINARY_TYPE_BLOB;
-                        $connection->websocketType = "\x8a";
-                        $pingCb = $connection->onWebSocketPing ?? $connection->worker->onWebSocketPing ?? false;
-                        if ($pingCb) {
-                            try {
-                                $pingCb($connection, $pingData);
-                            } catch (Throwable $e) {
-                                Worker::stopAll(250, $e);
-                            }
-                        } else {
-                            $connection->send($pingData);
-                        }
-                        $connection->websocketType = $tmpConnectionType;
-                        if ($recvLen > $currentFrameLength) {
-                            return static::input(substr($buffer, $currentFrameLength), $connection);
-                        }
-                    }
-                    return 0;
-                }
-
-                if ($opcode === 0xa) {
-                    if ($recvLen >= $currentFrameLength) {
-                        $pongData = static::decode(substr($buffer, 0, $currentFrameLength), $connection);
-                        $connection->consumeRecvBuffer($currentFrameLength);
-                        $tmpConnectionType = $connection->websocketType ?? static::BINARY_TYPE_BLOB;
-                        $connection->websocketType = "\x8a";
-                        // Try to emit onWebSocketPong callback.
-                        $pongCb = $connection->onWebSocketPong ?? $connection->worker->onWebSocketPong ?? false;
-                        if ($pongCb) {
-                            try {
-                                $pongCb($connection, $pongData);
-                            } catch (Throwable $e) {
-                                Worker::stopAll(250, $e);
-                            }
-                        }
-                        $connection->websocketType = $tmpConnectionType;
-                        if ($recvLen > $currentFrameLength) {
-                            return static::input(substr($buffer, $currentFrameLength), $connection);
-                        }
-                    }
-                    return 0;
-                }
-                return $currentFrameLength;
-            }
-
-            $connection->context->websocketCurrentFrameLength = $currentFrameLength;
-        }
-
-        // Received just a frame length data.
-        if ($connection->context->websocketCurrentFrameLength === $recvLen) {
-            static::decode($buffer, $connection);
-            $connection->consumeRecvBuffer($connection->context->websocketCurrentFrameLength);
-            $connection->context->websocketCurrentFrameLength = 0;
+            // The length of the received data is less than the length of a frame.
             return 0;
         }
-
-        // The length of the received data is greater than the length of a frame.
-        if ($connection->context->websocketCurrentFrameLength < $recvLen) {
-            static::decode(substr($buffer, 0, $connection->context->websocketCurrentFrameLength), $connection);
-            $connection->consumeRecvBuffer($connection->context->websocketCurrentFrameLength);
-            $currentFrameLength = $connection->context->websocketCurrentFrameLength;
-            $connection->context->websocketCurrentFrameLength = 0;
-            // Continue to read next frame.
-            return static::input(substr($buffer, $currentFrameLength), $connection);
-        }
-
-        // The length of the received data is less than the length of a frame.
-        return 0;
     }
 
     public static function encode(mixed $buffer, TcpConnection $connection): string
