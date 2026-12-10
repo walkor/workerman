@@ -18,6 +18,7 @@ namespace Workerman\Protocols\Http;
 
 use Stringable;
 
+use function preg_replace;
 use function str_replace;
 
 /**
@@ -36,6 +37,12 @@ class ServerSentEvents implements Stringable
     {
         $buffer = '';
         $data = $this->data;
+        // CR, LF and CRLF all end a line in an event stream, so none of them may stay inside a field.
+        foreach (['', 'event', 'id', 'retry'] as $field) {
+            if (isset($data[$field])) {
+                $data[$field] = str_replace(["\r", "\n"], '', (string)$data[$field]);
+            }
+        }
         if (isset($data[''])) {
             $buffer = ": {$data['']}\n";
         }
@@ -49,7 +56,7 @@ class ServerSentEvents implements Stringable
             $buffer .= "retry: {$data['retry']}\n";
         }
         if (isset($data['data'])) {
-            $buffer .= 'data: ' . str_replace("\n", "\ndata: ", $data['data']) . "\n";
+            $buffer .= 'data: ' . preg_replace('/\r\n|\r|\n/', "\ndata: ", (string)$data['data']) . "\n";
         }
         return "$buffer\n";
     }
