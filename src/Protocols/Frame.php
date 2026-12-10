@@ -38,7 +38,8 @@ class Frame
             return 0;
         }
         $unpackData = unpack('Ntotal_length', $buffer);
-        return $unpackData['total_length'];
+        // The length counts its own 4 bytes. A smaller one is invalid, and 0 would mean "need more data" forever.
+        return $unpackData['total_length'] >= 4 ? $unpackData['total_length'] : -1;
     }
 
     /**
