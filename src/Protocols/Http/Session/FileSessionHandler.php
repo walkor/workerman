@@ -18,6 +18,7 @@ namespace Workerman\Protocols\Http\Session;
 
 use Exception;
 use Workerman\Protocols\Http\Session;
+use function chmod;
 use function clearstatcache;
 use function file_get_contents;
 use function file_put_contents;
@@ -32,6 +33,7 @@ use function strlen;
 use function sys_get_temp_dir;
 use function time;
 use function touch;
+use function umask;
 use function unlink;
 
 /**
@@ -110,7 +112,15 @@ class FileSessionHandler implements SessionHandlerInterface
     public function write(string $sessionId, string $sessionData): bool
     {
         $tempFile = static::$sessionSavePath . uniqid(bin2hex(random_bytes(8)), true);
-        if (!file_put_contents($tempFile, $sessionData)) {
+        // Session data is private to this user, like php's own files handler: Worker::daemonize() sets
+        // umask(0), which would otherwise leave the file readable and writable by every local user.
+        $umask = umask(0077);
+        try {
+            $written = file_put_contents($tempFile, $sessionData);
+        } finally {
+            umask($umask);
+        }
+        if (!$written) {
             return false;
         }
         return rename($tempFile, static::sessionFile($sessionId));
@@ -199,7 +209,9 @@ class FileSessionHandler implements SessionHandlerInterface
             }
             static::$sessionSavePath = $path;
             if (!is_dir($path)) {
-                mkdir($path, 0777, true);
+                // 0700 has to be set explicitly, mkdir() would let a umask of 0 widen it.
+                mkdir($path, 0700, true);
+                chmod($path, 0700);
             }
         }
         return $path;
