@@ -2804,7 +2804,8 @@ class Worker
                     if ($parser && method_exists($parser, 'input')) {
                         while ($recvBuffer !== '') {
                             $len = $parser::input($recvBuffer, $connection);
-                            if ($len === 0) {
+                            // 0 is an incomplete package, a negative length an invalid one: drop the datagram.
+                            if ($len <= 0) {
                                 return;
                             }
                             $package = substr($recvBuffer, 0, $len);
