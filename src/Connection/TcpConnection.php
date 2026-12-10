@@ -706,6 +706,17 @@ class TcpConnection extends ConnectionInterface implements JsonSerializable
                 if ($buffer !== '' && $buffer !== false && $this->eventLoop instanceof Swoole) {
                     while (($chunk = @fread($socket, self::READ_BUFFER_SIZE)) !== '' && $chunk !== false) {
                         $buffer .= $chunk;
+                        // A peer that keeps sending would grow this single read without limit, before any protocol
+                        // gets to apply maxPackageSize. Stop at one package worth of data and come back for the rest:
+                        // it may already sit inside OpenSSL, where no readable event will announce it.
+                        if (strlen($buffer) >= $this->maxPackageSize) {
+                            $this->eventLoop->delay(0.001, function () use ($socket): void {
+                                if ($this->status === self::STATUS_ESTABLISHED && !$this->isPaused && is_resource($socket)) {
+                                    $this->baseRead($socket, false);
+                                }
+                            });
+                            break;
+                        }
                     }
                 }
             }
