@@ -37,6 +37,7 @@ use function ltrim;
 use function preg_match;
 use function preg_replace;
 use function strlen;
+use function strpbrk;
 use function strpos;
 use function strtolower;
 use function substr;
@@ -140,7 +141,7 @@ class Http
         // Validate request line: METHOD SP origin-form SP HTTP/1.x
         $firstLineEnd = strpos($header, "\r\n");
         if (!preg_match(
-            '~^(?-i:GET|POST|OPTIONS|HEAD|DELETE|PUT|PATCH) /[^\x00-\x20\x7f]* (?-i:HTTP)/1\.(?<minor>[0-9])$~',
+            '~^(?-i:GET|POST|OPTIONS|HEAD|DELETE|PUT|PATCH) /[^\x00-\x20\x7f]* (?-i:HTTP)/1\.(?<minor>[0-9])$~D',
             substr($header, 0, $firstLineEnd),
             $matches
         )) {
@@ -157,7 +158,8 @@ class Http
             }
             $parts = explode(':', $line, 2);
             // field-name must be a token: 1*tchar (RFC 7230 §3.2.6)
-            if (!isset($parts[1]) || !preg_match('/^[a-zA-Z0-9!#$%&\'*+\-.^_`|~]+$/', $parts[0])) {
+            // A bare CR, LF or NUL in a value is refused: a proxy that reads it as a line ending sees other headers.
+            if (!isset($parts[1]) || !preg_match('/^[a-zA-Z0-9!#$%&\'*+\-.^_`|~]+$/D', $parts[0]) || strpbrk($parts[1], "\r\n\0") !== false) {
                 $connection->end(static::HTTP_400, true);
                 return 0;
             }
@@ -170,7 +172,7 @@ class Http
             $connection->end(static::HTTP_400, true);
             return 0;
         }
-        if ($hostCount === 1 && !preg_match('/^(?:\[[^\]\r\n]+\]|[^\s:\/\[\]\r\n]+)(?::[0-9]+)?$/', $headers['host'][0])) {
+        if ($hostCount === 1 && !preg_match('/^(?:\[[^\]\r\n]+\]|[^\s:\/\[\]\r\n]+)(?::[0-9]+)?$/D', $headers['host'][0])) {
             $connection->end(static::HTTP_400, true);
             return 0;
         }
@@ -229,7 +231,7 @@ class Http
         while (true) {
             $lineEnd = strpos($buffer, "\r\n", $pos);
             if ($lineEnd === false) {
-                return 0;
+                return static::chunkedNeedMore($connection, $bufLen);
             }
 
             $semiPos = strpos($buffer, ';', $pos);
@@ -252,7 +254,7 @@ class Http
                 while (true) {
                     $lineEnd = strpos($buffer, "\r\n", $pos);
                     if ($lineEnd === false) {
-                        return 0;
+                        return static::chunkedNeedMore($connection, $bufLen);
                     }
                     if ($lineEnd === $pos) {
                         $totalLength = $pos + 2;
@@ -266,6 +268,11 @@ class Http
                 }
             }
 
+            // Checked before waiting for the chunk, so an oversized one is refused instead of buffered.
+            if ($pos + $chunkSize + 2 > $maxSize) {
+                $connection->end(static::HTTP_413, true);
+                return 0;
+            }
             if ($pos + $chunkSize + 2 > $bufLen) {
                 return 0;
             }
@@ -274,12 +281,23 @@ class Http
                 return 0;
             }
             $pos += $chunkSize + 2;
-
-            if ($pos > $maxSize) {
-                $connection->end(static::HTTP_413, true);
-                return 0;
-            }
         }
+    }
+
+    /**
+     * An incomplete chunked message: wait for more data, unless it already passed maxPackageSize.
+     * TcpConnection does not bound the receive buffer while input() returns 0.
+     *
+     * @param TcpConnection $connection
+     * @param int $bufLen
+     * @return int
+     */
+    protected static function chunkedNeedMore(TcpConnection $connection, int $bufLen): int
+    {
+        if ($bufLen > $connection->maxPackageSize) {
+            $connection->end(static::HTTP_413, true);
+        }
+        return 0;
     }
 
     /**

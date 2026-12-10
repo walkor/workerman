@@ -112,3 +112,45 @@ it('tests http connection', function () {
         ->and($response->getBody()->getContents())
         ->toBe('404 not found');
 });
+/**
+ * Send raw bytes to the stub server and return everything it answers until it closes or goes quiet.
+ */
+function httpFeatureRawRequest(string $raw): string
+{
+    $socket = stream_socket_client('tcp://127.0.0.1:8080', $errno, $errstr, 2);
+    stream_set_timeout($socket, 1);
+    fwrite($socket, $raw);
+    $response = '';
+    while (!feof($socket)) {
+        $chunk = fread($socket, 8192);
+        if ($chunk === false || $chunk === '') {
+            break;
+        }
+        $response .= $chunk;
+    }
+    fclose($socket);
+
+    return $response;
+}
+
+it('answers 400 to a bare CR, LF or NUL in the header block over a real connection', function (string $raw) {
+    expect(httpFeatureRawRequest($raw))->toStartWith('HTTP/1.1 400 Bad Request');
+})->with([
+    'LF hides a Content-Length' => ["GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\nContent-Length: 5\r\n\r\n"],
+    'CR hides a Content-Length' => ["GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\rContent-Length: 5\r\n\r\n"],
+    'NUL in a value' => ["GET / HTTP/1.1\r\nHost: a\r\nX-A: 1\0b\r\n\r\n"],
+    'LF after the request line' => ["GET / HTTP/1.1\n\r\nHost: a\r\n\r\n"],
+    'LF after the Host value' => ["GET / HTTP/1.1\r\nHost: a.com\n\r\n\r\n"],
+])->skipOnWindows();
+
+it('answers 413 to a chunk larger than maxPackageSize before its data arrives', function () {
+    $response = httpFeatureRawRequest("POST /post HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n7FFFFFFF\r\nabc");
+
+    expect($response)->toStartWith('HTTP/1.1 413 Payload Too Large');
+})->skipOnWindows();
+
+it('still serves a normal chunked request over a real connection', function () {
+    $response = httpFeatureRawRequest("POST /post HTTP/1.1\r\nHost: a\r\nContent-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nfoo=\r\n3;ext=1\r\nbar\r\n0\r\n\r\n");
+
+    expect($response)->toStartWith('HTTP/1.1 200 OK')->toEndWith('{"foo":"bar"}');
+})->skipOnWindows();

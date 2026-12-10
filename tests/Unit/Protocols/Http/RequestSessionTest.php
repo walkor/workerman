@@ -269,3 +269,14 @@ describe('sessionId setter', function () {
         });
     });
 });
+
+it('validates the whole session id, including a trailing line feed', function (string $sid, bool $valid) {
+    $request = new Request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+    expect($request->isValidSessionId($sid))->toBe($valid);
+})->with([
+    'valid' => ['abcdefghijklmnop', true],
+    'trailing line feed' => ["abcdefghijklmnop\n", false],
+    'path separator' => ['../../abcdefghijklmnop', false],
+    'too short' => ['abc', false],
+]);

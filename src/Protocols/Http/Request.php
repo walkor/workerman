@@ -402,7 +402,7 @@ class Request implements Stringable
      */
     public function isValidSessionId(mixed $sessionId): bool
     {
-        return is_string($sessionId) && preg_match('/^[a-zA-Z0-9,-]{16,256}$/', $sessionId);
+        return is_string($sessionId) && preg_match('/^[a-zA-Z0-9,-]{16,256}$/D', $sessionId);
     }
 
     /**

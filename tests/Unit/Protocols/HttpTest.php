@@ -868,3 +868,88 @@ describe('HTTP/1.1 pipelining (Http::input)', function () {
         $tcpConnection->shouldNotHaveReceived('end');
     });
 });
+
+it('rejects bare CR, LF or NUL inside the request line and header fields in ::input', function (string $buffer) {
+    testWithConnectionEnd(function (TcpConnection $tcpConnection) use ($buffer) {
+        expect(Http::input($buffer, $tcpConnection))->toBe(0);
+    }, '400 Bad Request');
+})->with([
+    'LF hides a Content-Length inside a header value' => ["GET / HTTP/1.1\r\nHost: h\r\nX-A: 1\nContent-Length: 5\r\n\r\n"],
+    'CR hides a Content-Length inside a header value' => ["GET / HTTP/1.1\r\nHost: h\r\nX-A: 1\rContent-Length: 5\r\n\r\n"],
+    'LF hides a Transfer-Encoding inside a header value' => ["POST / HTTP/1.1\r\nHost: h\r\nX-A: 1\nTransfer-Encoding: chunked\r\n\r\n"],
+    'NUL inside a header value' => ["GET / HTTP/1.1\r\nHost: h\r\nX-A: 1\0b\r\n\r\n"],
+    'LF at the end of a header value' => ["GET / HTTP/1.1\r\nHost: h\r\nCookie: a=b\n\r\n\r\n"],
+    'LF at the end of the request line' => ["GET / HTTP/1.1\n\r\nHost: h\r\n\r\n"],
+    'LF at the end of the Host value' => ["GET / HTTP/1.1\r\nHost: example.com\n\r\n\r\n"],
+    'LF at the end of a header name' => ["GET / HTTP/1.1\r\nHost: h\r\nContent-Length\n: 5\r\n\r\n"],
+    'LF line endings only' => ["GET / HTTP/1.1\nHost: h\n\r\n\r\n"],
+]);
+
+it('still accepts tabs and other visible characters in header values in ::input', function () {
+    $buffer = "GET / HTTP/1.1\r\nHost: h\r\nX-A: a\tb; c=\"d\" \xe4\xb8\xad\r\n\r\n";
+    /** @var TcpConnection&\Mockery\MockInterface $tcpConnection */
+    $tcpConnection = Mockery::spy(TcpConnection::class);
+    $tcpConnection->maxPackageSize = 1024;
+
+    expect(Http::input($buffer, $tcpConnection))->toBe(strlen($buffer));
+    $tcpConnection->shouldNotHaveReceived('end');
+});
+
+describe('chunked requests cannot be buffered past maxPackageSize (Http::input)', function () {
+    $head = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    it('rejects a chunk whose declared size passes the limit before its data arrives', function (string $size) use ($head) {
+        testWithConnectionEnd(function (TcpConnection $tcpConnection) use ($head, $size) {
+            $tcpConnection->maxPackageSize = 1024;
+            expect(Http::input("$head$size\r\nabc", $tcpConnection))->toBe(0);
+        }, '413 Payload Too Large');
+    })->with(['400', '7FFFFFFF', '7FFFFFFFFFFFFFFF']);
+
+    it('rejects many small chunks once they add up past the limit', function () use ($head) {
+        testWithConnectionEnd(function (TcpConnection $tcpConnection) use ($head) {
+            $tcpConnection->maxPackageSize = 1024;
+            expect(Http::input($head . str_repeat("a\r\n0123456789\r\n", 100) . "a\r\n01", $tcpConnection))->toBe(0);
+        }, '413 Payload Too Large');
+    });
+
+    it('rejects an endless chunk-size line', function () use ($head) {
+        testWithConnectionEnd(function (TcpConnection $tcpConnection) use ($head) {
+            $tcpConnection->maxPackageSize = 1024;
+            expect(Http::input($head . '1;' . str_repeat('x', 2000), $tcpConnection))->toBe(0);
+        }, '413 Payload Too Large');
+    });
+
+    it('rejects an endless trailer section', function () use ($head) {
+        testWithConnectionEnd(function (TcpConnection $tcpConnection) use ($head) {
+            $tcpConnection->maxPackageSize = 1024;
+            expect(Http::input($head . "0\r\n" . str_repeat("X-T: 0123456789\r\n", 100) . 'X-T: unfinished', $tcpConnection))->toBe(0);
+        }, '413 Payload Too Large');
+    });
+
+    it('keeps waiting for an incomplete message that is still under the limit', function (string $rest) use ($head) {
+        /** @var TcpConnection&\Mockery\MockInterface $tcpConnection */
+        $tcpConnection = Mockery::spy(TcpConnection::class);
+        $tcpConnection->maxPackageSize = 1024;
+
+        expect(Http::input($head . $rest, $tcpConnection))->toBe(0);
+        $tcpConnection->shouldNotHaveReceived('end');
+    })->with([
+        'chunk size line not finished' => ['a'],
+        'chunk data not finished' => ["a\r\n0123"],
+        'trailers not finished' => ["a\r\n0123456789\r\n0\r\nX-T: 1\r\n"],
+    ]);
+
+    it('accepts a message of exactly maxPackageSize and rejects one byte more', function () use ($head) {
+        $buffer = $head . "a\r\n0123456789\r\n0\r\n\r\n";
+        /** @var TcpConnection&\Mockery\MockInterface $tcpConnection */
+        $tcpConnection = Mockery::spy(TcpConnection::class);
+        $tcpConnection->maxPackageSize = strlen($buffer);
+        expect(Http::input($buffer, $tcpConnection))->toBe(strlen($buffer));
+        $tcpConnection->shouldNotHaveReceived('end');
+
+        testWithConnectionEnd(function (TcpConnection $tcpConnection) use ($buffer) {
+            $tcpConnection->maxPackageSize = strlen($buffer) - 1;
+            expect(Http::input($buffer, $tcpConnection))->toBe(0);
+        }, '413 Payload Too Large');
+    });
+});
