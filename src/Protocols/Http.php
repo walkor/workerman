@@ -37,6 +37,7 @@ use function ltrim;
 use function preg_match;
 use function preg_replace;
 use function strlen;
+use function strpbrk;
 use function strpos;
 use function strtolower;
 use function substr;
@@ -140,7 +141,7 @@ class Http
         // Validate request line: METHOD SP origin-form SP HTTP/1.x
         $firstLineEnd = strpos($header, "\r\n");
         if (!preg_match(
-            '~^(?-i:GET|POST|OPTIONS|HEAD|DELETE|PUT|PATCH) /[^\x00-\x20\x7f]* (?-i:HTTP)/1\.(?<minor>[0-9])$~',
+            '~^(?-i:GET|POST|OPTIONS|HEAD|DELETE|PUT|PATCH) /[^\x00-\x20\x7f]* (?-i:HTTP)/1\.(?<minor>[0-9])$~D',
             substr($header, 0, $firstLineEnd),
             $matches
         )) {
@@ -157,7 +158,8 @@ class Http
             }
             $parts = explode(':', $line, 2);
             // field-name must be a token: 1*tchar (RFC 7230 §3.2.6)
-            if (!isset($parts[1]) || !preg_match('/^[a-zA-Z0-9!#$%&\'*+\-.^_`|~]+$/', $parts[0])) {
+            // A bare CR, LF or NUL in a value is refused: a proxy that reads it as a line ending sees other headers.
+            if (!isset($parts[1]) || !preg_match('/^[a-zA-Z0-9!#$%&\'*+\-.^_`|~]+$/D', $parts[0]) || strpbrk($parts[1], "\r\n\0") !== false) {
                 $connection->end(static::HTTP_400, true);
                 return 0;
             }
@@ -170,7 +172,7 @@ class Http
             $connection->end(static::HTTP_400, true);
             return 0;
         }
-        if ($hostCount === 1 && !preg_match('/^(?:\[[^\]\r\n]+\]|[^\s:\/\[\]\r\n]+)(?::[0-9]+)?$/', $headers['host'][0])) {
+        if ($hostCount === 1 && !preg_match('/^(?:\[[^\]\r\n]+\]|[^\s:\/\[\]\r\n]+)(?::[0-9]+)?$/D', $headers['host'][0])) {
             $connection->end(static::HTTP_400, true);
             return 0;
         }
@@ -222,19 +224,44 @@ class Http
         $connection->context ??= new \stdClass();
         $connection->context->chunked = true;
 
-        $pos = $headerLength;
         $bufLen = strlen($buffer);
         $maxSize = $connection->maxPackageSize;
+
+        // Continue where the previous call stopped. The receive buffer only grows while input() returns 0, so
+        // everything before that position is unchanged; parsing it again on every read costs quadratic time.
+        $pos = $headerLength;
+        $inTrailers = false;
+        $resume = $connection->context->chunkedResume ?? null;
+        unset($connection->context->chunkedResume);
+        if ($resume !== null && $resume[0] === $headerLength && $resume[1] <= $bufLen) {
+            [, $pos, $inTrailers] = $resume;
+        }
 
         while (true) {
             $lineEnd = strpos($buffer, "\r\n", $pos);
             if ($lineEnd === false) {
-                return 0;
+                return static::chunkedNeedMore($connection, $bufLen, $headerLength, $pos, $inTrailers);
             }
 
-            $semiPos = strpos($buffer, ';', $pos);
-            $hexEnd = ($semiPos !== false && $semiPos < $lineEnd) ? $semiPos : $lineEnd;
-            $hexStr = substr($buffer, $pos, $hexEnd - $pos);
+            if ($inTrailers) {
+                if ($lineEnd === $pos) {
+                    $totalLength = $pos + 2;
+                    if ($totalLength > $maxSize) {
+                        $connection->end(static::HTTP_413, true);
+                        return 0;
+                    }
+                    return $totalLength;
+                }
+                $pos = $lineEnd + 2;
+                continue;
+            }
+
+            // Look for the chunk extension inside this line only, not in the rest of the buffer.
+            $hexStr = substr($buffer, $pos, $lineEnd - $pos);
+            $semiPos = strpos($hexStr, ';');
+            if ($semiPos !== false) {
+                $hexStr = substr($hexStr, 0, $semiPos);
+            }
 
             if ($hexStr === '' || !ctype_xdigit($hexStr) || isset($hexStr[16])) {
                 $connection->end(static::HTTP_400, true);
@@ -246,40 +273,49 @@ class Http
                 $connection->end(static::HTTP_400, true);
                 return 0;
             }
-            $pos = $lineEnd + 2;
+            $dataPos = $lineEnd + 2;
 
             if ($chunkSize === 0) {
-                while (true) {
-                    $lineEnd = strpos($buffer, "\r\n", $pos);
-                    if ($lineEnd === false) {
-                        return 0;
-                    }
-                    if ($lineEnd === $pos) {
-                        $totalLength = $pos + 2;
-                        if ($totalLength > $maxSize) {
-                            $connection->end(static::HTTP_413, true);
-                            return 0;
-                        }
-                        return $totalLength;
-                    }
-                    $pos = $lineEnd + 2;
-                }
+                $pos = $dataPos;
+                $inTrailers = true;
+                continue;
             }
 
-            if ($pos + $chunkSize + 2 > $bufLen) {
-                return 0;
-            }
-            if (substr($buffer, $pos + $chunkSize, 2) !== "\r\n") {
-                $connection->end(static::HTTP_400, true);
-                return 0;
-            }
-            $pos += $chunkSize + 2;
-
-            if ($pos > $maxSize) {
+            // Checked before waiting for the chunk, so an oversized one is refused instead of buffered.
+            if ($dataPos + $chunkSize + 2 > $maxSize) {
                 $connection->end(static::HTTP_413, true);
                 return 0;
             }
+            if ($dataPos + $chunkSize + 2 > $bufLen) {
+                return static::chunkedNeedMore($connection, $bufLen, $headerLength, $pos, false);
+            }
+            if (substr($buffer, $dataPos + $chunkSize, 2) !== "\r\n") {
+                $connection->end(static::HTTP_400, true);
+                return 0;
+            }
+            $pos = $dataPos + $chunkSize + 2;
         }
+    }
+
+    /**
+     * An incomplete chunked message: wait for more data, unless it already passed maxPackageSize.
+     * TcpConnection does not bound the receive buffer while input() returns 0.
+     *
+     * @param TcpConnection $connection
+     * @param int $bufLen
+     * @param int $headerLength
+     * @param int $pos start of the first line that is not complete yet
+     * @param bool $inTrailers
+     * @return int
+     */
+    protected static function chunkedNeedMore(TcpConnection $connection, int $bufLen, int $headerLength, int $pos, bool $inTrailers): int
+    {
+        if ($bufLen > $connection->maxPackageSize) {
+            $connection->end(static::HTTP_413, true);
+            return 0;
+        }
+        $connection->context->chunkedResume = [$headerLength, $pos, $inTrailers];
+        return 0;
     }
 
     /**
@@ -326,9 +362,12 @@ class Http
                 break;
             }
 
-            $semiPos = strpos($buffer, ';', $pos);
-            $hexEnd = ($semiPos !== false && $semiPos < $lineEnd) ? $semiPos : $lineEnd;
-            $hexStr = substr($buffer, $pos, $hexEnd - $pos);
+            // Look for the chunk extension inside this line only, not in the rest of the buffer.
+            $hexStr = substr($buffer, $pos, $lineEnd - $pos);
+            $semiPos = strpos($hexStr, ';');
+            if ($semiPos !== false) {
+                $hexStr = substr($hexStr, 0, $semiPos);
+            }
             if ($hexStr === '' || !ctype_xdigit($hexStr) || isset($hexStr[16])) {
                 break;
             }
