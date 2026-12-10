@@ -488,6 +488,13 @@ class Websocket
         // Parse the header block only, anything after it is already websocket frame data.
         $header = substr($buffer, 0, $headerLength);
 
+        // Same rule as Http::input(): a bare CR, a bare LF or a NUL would give the Request built from this
+        // block headers that a proxy in front did not see.
+        if (preg_match('/\r(?!\n)|(?<!\r)\n|\x00/', $header)) {
+            $connection->close($HTTP_400, true);
+            return 0;
+        }
+
         // Check WebSocket version - RFC 6455 Section 4.4
         if (preg_match("/Sec-WebSocket-Version: *(.*?)\r\n/i", $header, $match)) {
             if($match[1] !== '13') {
