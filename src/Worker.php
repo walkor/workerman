@@ -1541,7 +1541,17 @@ class Worker
         }
 
         static::$masterPid = posix_getpid();
-        if (false === file_put_contents(static::$pidFile, static::$masterPid)) {
+        // daemonize() sets umask(0), which would leave the pid file writable by every local user, who could
+        // then aim the signals of stop, reload and status at another process. Unlink first so that a file
+        // left behind with the old mode is not reused.
+        @unlink(static::$pidFile);
+        $umask = umask(0022);
+        try {
+            $saved = file_put_contents(static::$pidFile, static::$masterPid);
+        } finally {
+            umask($umask);
+        }
+        if (false === $saved) {
             throw new RuntimeException('can not save pid to ' . static::$pidFile);
         }
     }
