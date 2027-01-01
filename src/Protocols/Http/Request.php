@@ -661,15 +661,16 @@ class Request implements Stringable
             if (!strpos($contentLine, ': ')) {
                 return 0;
             }
-            [$key, $value] = explode(': ', $contentLine);
+            [$key, $value] = explode(': ', $contentLine, 2);
             switch (strtolower($key)) {
 
                 case "content-disposition":
+                    $params = $this->parseDispositionParams($value);
                     // Is file data.
-                    if (preg_match('/name="(.*?)"; filename="(.*?)"/i', $value, $match)) {
+                    if (isset($params['name'], $params['filename'])) {
                         $error = 0;
                         $tmpFile = '';
-                        $fileName = $match[1];
+                        $fileName = $params['name'];
                         $size = strlen($boundaryValue);
                         $tmpUploadDir = HTTP::uploadTmpDir();
                         if (!$tmpUploadDir) {
@@ -684,14 +685,14 @@ class Request implements Stringable
                         }
                         $uploadKey = $fileName;
                         // Parse upload files.
-                        $file = [...$file, 'name' => $match[2], 'tmp_name' => $tmpFile, 'size' => $size, 'error' => $error, 'full_path' => $match[2]];
+                        $file = [...$file, 'name' => $params['filename'], 'tmp_name' => $tmpFile, 'size' => $size, 'error' => $error, 'full_path' => $params['filename']];
                         $file['type'] ??= '';
                         break;
                     }
                     // Is post field.
                     // Parse $POST.
-                    if (preg_match('/name="(.*?)"$/', $value, $match)) {
-                        $k = $match[1];
+                    if (isset($params['name'])) {
+                        $k = $params['name'];
                         $postEncodeString .= urlencode($k) . "=" . urlencode($boundaryValue) . '&';
                     }
                     return $sectionEndOffset + strlen($boundary) + 2;
@@ -712,6 +713,24 @@ class Request implements Stringable
         $files[] = $file;
 
         return $sectionEndOffset + strlen($boundary) + 2;
+    }
+
+    /**
+     * Parse the parameters of a Content-Disposition header.
+     *
+     * The quotes are optional, HttpClient of .NET sends: form-data; name=file; filename=a.txt
+     * A quoted value ends at the quote before the next semicolon or at the end of the header.
+     *
+     * @param string $value
+     * @return array<string, string>
+     */
+    protected function parseDispositionParams(string $value): array
+    {
+        $pattern = '/(?:^|[\s;,])([^\s;,="]+)\s*=\s*(?|"(.*?)(?:"(?=\s*(?:;|$))|$)|([^\s;]*))/';
+        if (!preg_match_all($pattern, $value, $matches)) {
+            return [];
+        }
+        return array_combine(array_map('strtolower', $matches[1]), $matches[2]);
     }
 
     /**
